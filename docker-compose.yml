@@ -1,0 +1,49 @@
+services:
+  db:
+    image: public.ecr.aws/docker/library/postgres:16
+    environment:
+      POSTGRES_USER: tatkal
+      POSTGRES_PASSWORD: tatkal
+      POSTGRES_DB: tatkal
+    # Default max_connections is 100. We keep the default on purpose.
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"   # 5433 on your machine (5432 is taken by your local Postgres)
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tatkal"]
+      interval: 2s
+      retries: 30
+
+  payment:
+    build: ./payment
+    environment:
+      DATABASE_URL: postgresql://tatkal:tatkal@db:5432/tatkal
+    depends_on:
+      db: { condition: service_healthy }
+
+  app:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://tatkal:tatkal@db:5432/tatkal
+      PAYMENT_URL: http://payment:9000
+      PAYMENT_TIMEOUT_SECONDS: "5"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db: { condition: service_healthy }
+      payment: { condition: service_started }
+
+  # Only started when you ask for it: docker compose --profile loadtest run ...
+  locust:
+    build: ./loadtest
+    profiles: ["loadtest"]
+    volumes:
+      - ./loadtest:/mnt/locust
+      - ./results:/mnt/results
+    working_dir: /mnt/locust
+    depends_on: [app]
+
+volumes:
+  pgdata:
