@@ -5,8 +5,11 @@ Tatkal seats. This project rebuilds that problem in stages:
 
 | Stage | Goal |
 |---|---|
-| **1 (this one)** | A naive version that *will* break, so we can measure exactly how |
-| 2+ | Fix the problems one by one |
+| 1 (tag `stage-1`) | A naive version that *will* break, so we can measure exactly how |
+| **2 (current)** | Fix double booking: seat locking, a unique constraint, 5-minute seat holds |
+| 3+ | Fix the remaining problems one at a time |
+
+To see an older stage: `git checkout stage-1` (then `docker compose down -v && docker compose up -d --build`).
 
 ## What's in the box
 
@@ -47,18 +50,23 @@ curl localhost:8000/bookings/<id> -H "Authorization: Bearer <token>"
 
 # Smaller or bigger runs:
 USERS=500 SPAWN_RATE=100 ./run_loadtest.sh
+# Output files are named by STAGE (default stage2): results/stage2.html, results/stage2_audit.txt
+STAGE=my-experiment ./run_loadtest.sh
 
 # 4. Audit the database at any time
 docker compose exec app python report.py
 
 # 5. Stop everything (add -v to also delete the database volume)
 docker compose down
+
+# After a schema change (e.g. moving between stages), recreate the database:
+docker compose down -v && docker compose up -d --build
 ```
 
 The script resets the DB and schedules the booking window 45 s in the future.
 Locust spawns all 5,000 users during that time; they log in and wait. When the
 clock hits the opening time, they all fire at once. After the run, open
-`results/stage1.html` in a browser for graphs.
+`results/stage2.html` in a browser for graphs.
 
 Postgres is exposed on **localhost:5433** (5432 was taken by a local Postgres).
 Base images come from `public.ecr.aws/docker/library/...`, an official mirror of
@@ -72,8 +80,9 @@ Docker Hub, because pulls from Docker Hub hung on the machine this was built on.
 4. On a server error or timeout, retries search/book up to 3 times, like a frustrated human. Gives up after 30 s without a response.
 5. Never pays twice. Stops when it gets a ticket, gets "sold out", or gets "payment declined".
 
-## Design decisions (and why they're naive)
+## Stage 1 design decisions (and why they're naive)
 
+Decisions 2–4 are fixed in Stage 2 (see below); the rest are still naive.
 Every one of these is a deliberate Stage 1 choice, marked `[NAIVE]` in `app/main.py`.
 
 1. **A new DB connection per request, held for the whole request.** Opening a
@@ -165,3 +174,119 @@ free" seats.
 4. Seat held only after payment → huge race window, and seats left unsold
 5. Payment timeout path can charge users without a ticket (hidden for now)
 6. Bookings stuck in `PENDING_PAYMENT` forever, with nothing cleaning them up
+
+## Stage 2: fix double booking
+
+**Only the double-booking problem was fixed.** Connection-per-request, no cache,
+and the synchronous bank call are unchanged, so any difference in the numbers
+comes from these three fixes. Changed code is marked `[STAGE 2]` in
+`app/main.py`, `db/init.sql` and `app/report.py`.
+
+### The three fixes
+
+**1. Seat locking with `SELECT ... FOR UPDATE SKIP LOCKED`** (`create_booking` in `app/main.py`)
+
+Picking a seat and claiming it now happen inside **one transaction**:
+
+```sql
+SELECT seat_no FROM seats
+WHERE status = 'AVAILABLE' OR (status = 'HELD' AND held_until < now())
+ORDER BY seat_no LIMIT 1
+FOR UPDATE SKIP LOCKED;   -- lock it; skip seats someone else is locking right now
+-- then: INSERT booking (HELD), UPDATE seat -> HELD, COMMIT
+```
+
+- `FOR UPDATE` puts a lock on the seat row. Until we commit, nobody else can
+  lock that same row, so two people can never claim the same seat.
+- `SKIP LOCKED` says "if seat 1 is locked, don't wait in line, take seat 2".
+  Without it, all 5,000 requests would queue behind seat 1's lock, one at a time.
+  With it, 500 simultaneous requests get 500 different seats in parallel.
+- The seat is marked `HELD` *before* payment, not after. Stage 1's 1–3 second
+  "seat looks free during payment" window is gone.
+
+**2. A unique constraint as a safety net** (`db/init.sql`)
+
+```sql
+CREATE UNIQUE INDEX one_confirmed_booking_per_seat
+    ON bookings (train_id, seat_no) WHERE status = 'CONFIRMED';
+```
+
+The database itself now refuses a second CONFIRMED booking for the same seat,
+even if the code has a bug. It's a *partial* index: old FAILED/EXPIRED bookings
+for a seat don't count. Tested by hand: forcing a second confirmation in raw SQL
+fails with `duplicate key value violates unique constraint`.
+
+**3. Seat holds, 5 minutes** (`create_booking`, `pay`, `release_expired_holds`)
+
+```
+AVAILABLE ──book──► HELD (5 min) ──pay OK──► BOOKED / CONFIRMED
+                      │
+                      ├──pay failed──► seat back to AVAILABLE immediately
+                      └──5 min passed──► EXPIRED; seat back to AVAILABLE (sweeper)
+```
+
+- A **sweeper** thread in the app runs every 15 s. It marks expired holds
+  `EXPIRED` and frees their seats. Seats with expired holds can also be grabbed
+  by new bookings straight away, without waiting for the sweeper.
+- `pay` re-checks, with the booking and seat rows locked, that you *still* hold the
+  seat before confirming. All the "after payment" writes are one transaction:
+  all or nothing.
+- Stage 1's `PENDING_PAYMENT` status (stuck forever) no longer exists.
+
+### Stage 2 results: compared with Stage 1
+
+Same test: 5,000 users, 100 seats, same laptop. Stage 1 = 3 runs, Stage 2 = 2 runs.
+
+| | Stage 1 | Stage 2 |
+|---|---|---|
+| **Double bookings** (seats with >1 confirmed owner) | 17–20 seats, up to **77 owners** for one seat | **0** |
+| Confirmed tickets issued | 655–726 (for 100 seats!) | 39–44 (all real, 1 per seat) |
+| Passengers holding a seat someone else also holds | 638–708 | **0** |
+| **Empty seats** at end of test | 80–83 (sellable but ignored) | 0 at end of test (56–61 on hold); those 56–61 were free again 5 min later |
+| **Paid but no seat** (bank SUCCESS, booking not confirmed) | 0 (but ~700 paid for a shared seat) | **0** |
+| **Stuck bookings** (can never finish) | 813–906 `PENDING_PAYMENT`, forever | **0** (unpaid holds auto-expire) |
+| **Errors** (failed requests) | 48–50% | 26–27% |
+| DB "too many clients" errors | ~9,300 | ~2,900 |
+| Book: median / max | 0.3 s / 1.2 s | 0.5 s / 1.1 s |
+| Search: median / max | 2.3–3.5 s / 30–38 s | 5.6–6.1 s / 18–20 s |
+| All requests: p95 | 22–25 s | 14–16 s |
+
+### What each fix did, in simple words
+
+- **Locking → no more double booking.** It's like a ticket counter where you
+  physically pick up the seat card. While you hold it, nobody else can take it.
+  `SKIP LOCKED` means the next person in line picks up the next card instead of
+  waiting for yours.
+- **Unique constraint → a guarantee, not a hope.** The locking code *should*
+  prevent double booking. The constraint makes sure that even if it doesn't, the
+  database refuses. Cheap insurance.
+- **Seat holds → nothing stuck, and seats come back.** In Stage 1 a crashed
+  payment left a booking in limbo forever. Now every unpaid seat has an expiry
+  time. In run 1, 56 seats were on hold at the end; at 15:34:33 the sweeper
+  released all of them (`results/stage2_audit_after_holds_expired.txt`).
+
+### Why errors went down (even though we didn't fix them)
+
+All 100 seats were *claimed* within about 2.6 seconds of the window opening (measured in run 2). After that, search correctly says
+"0 available", users go home, and fewer people pile up on retries. The load
+dropped because the system started giving correct answers, not because it got
+faster.
+
+### What Stage 2 revealed: the next bottleneck
+
+Only **39–44 of the 100 seats were actually paid for**. The other 56–61 were held
+by people whose **pay request crashed** with a 500 error, because the database had
+run out of connections. In this test those users give up, so their seats sat
+on hold for 5 minutes and then came back after the crowd had left.
+
+So correctness is fixed, but the system still can't keep up. **Connection
+exhaustion now directly costs us ticket sales.** That makes it the obvious next
+thing to fix.
+
+### Still broken (for later stages)
+
+1. DB connection exhaustion → 500 errors, failed payments, wasted holds
+2. Every search hits the DB (`COUNT(*)`) → slow under load
+3. The bank call is synchronous with a 5 s timeout → can still charge someone
+   without confirming (and "hold lost during payment" has no refund yet)
+4. No limit on how many users hit the system at once (no queue / rate limiting)

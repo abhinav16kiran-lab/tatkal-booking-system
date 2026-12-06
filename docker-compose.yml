@@ -29,6 +29,7 @@ services:
       DATABASE_URL: postgresql://tatkal:tatkal@db:5432/tatkal
       PAYMENT_URL: http://payment:9000
       PAYMENT_TIMEOUT_SECONDS: "5"
+      HOLD_SECONDS: "300"         # [STAGE 2] 5-minute seat hold
     ports:
       - "8000:8000"
     depends_on:
