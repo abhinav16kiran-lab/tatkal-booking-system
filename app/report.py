@@ -4,11 +4,13 @@ Post-test audit. Reads the database directly and answers:
   2. Did anyone pay but not get a seat?
   3. [STAGE 2] Are any bookings stuck, or seats left empty?
   [STAGE 3] Also counts bookings stuck in PAYING (bank answered, result never saved).
+  [STAGE 4] Cache hit ratio, and whether the cached seat count matches the DB.
 Run:  docker compose exec app python report.py
 """
 import os
 
 import psycopg
+import redis
 
 conn = psycopg.connect(os.environ["DATABASE_URL"])
 q = lambda sql: conn.execute(sql).fetchall()  # noqa: E731
@@ -68,6 +70,14 @@ timing = q("""SELECT extract(epoch FROM max(b.created_at) - t.booking_opens_at),
               GROUP BY t.booking_opens_at""")
 fmt = lambda x: "-" if x is None else f"{float(x):.1f} s"  # noqa: E731
 
+# [STAGE 4] Cache statistics (counters kept by the search endpoint).
+r = redis.Redis.from_url(os.environ.get("REDIS_URL", "redis://redis:6379/0"), decode_responses=True)
+hits = int(r.get("stats:cache_hit") or 0)
+misses = int(r.get("stats:cache_miss") or 0)
+cached_now = r.get("train:12951:available")
+db_now = q("""SELECT count(*) FROM seats WHERE train_id = 12951
+              AND (status = 'AVAILABLE' OR (status = 'HELD' AND held_until < now()))""")[0][0]
+
 line = "-" * 60
 print(line)
 print("BOOKING AUDIT")
@@ -98,6 +108,12 @@ print(f"Q3. Empty seats (sellable now) : {seats_empty}")
 print(f"    Seats on a live 5-min hold : {seats_held_live}"
       + (f"  (next one released at {next_release:%H:%M:%S} UTC)" if next_release else ""))
 print(f"    Stuck bookings             : {stuck}")
+print(line)
+total = hits + misses
+print(f"Searches answered from cache   : {hits} of {total}"
+      + (f"  ({100 * hits / total:.1f}% hit ratio)" if total else ""))
+print(f"Searches that went to Postgres : {misses}")
+print(f"Seats left: cache={cached_now if cached_now is not None else '(expired)'}  DB={db_now}")
 print(line)
 if timing:
     print(f"Window open -> last booking    : {fmt(timing[0][0])}")

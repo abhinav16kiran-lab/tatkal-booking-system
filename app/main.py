@@ -11,7 +11,10 @@ that are still weak; comments tagged [STAGE 2] mark the double-booking fixes:
   4. a connection pool  (borrow a ready connection, give it back; never > 100 total)
   5. short transactions (no DB connection is held while we wait for the bank)
   6. confirm retries    (a successful payment ends in a confirmed seat)
-Everything else (no cache, no queue) is still deliberately naive.
+[STAGE 4] marks the seat-availability cache:
+  7. searches read "seats left" from Redis, not Postgres (cache-aside, 5 s TTL)
+  8. every change to a seat updates the cached count AFTER the DB commits
+Everything else (no queue, no rate limits) is still deliberately naive.
 """
 import os
 import secrets
@@ -21,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 import httpx
 import psycopg
+import redis
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from psycopg_pool import ConnectionPool, PoolTimeout
@@ -42,8 +46,12 @@ DB_POOL_SIZE = int(os.environ.get("DB_POOL_SIZE", "20"))
 DB_POOL_TIMEOUT_SECONDS = float(os.environ.get("DB_POOL_TIMEOUT_SECONDS", "2"))
 # [STAGE 3] How many times we retry writing the payment result to the DB.
 CONFIRM_ATTEMPTS = 5
+REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
+# [STAGE 4] Safety net: a cached count is thrown away after this many seconds, even if
+# we forgot to update it somewhere. Limits how long a wrong number can be shown.
+CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "5"))
 
-app = FastAPI(title="Tatkal Booking - Stage 3 (connection pool + short transactions)")
+app = FastAPI(title="Tatkal Booking - Stage 4 (Redis cache for seat availability)")
 
 # ---------------------------------------------------------------- [STAGE 3] connection pool
 # Opening a Postgres connection takes several ms and a new server process. Before,
@@ -69,6 +77,62 @@ def pool_busy(request: Request, exc: PoolTimeout):
                         headers={"Retry-After": "1"})
 
 
+# ---------------------------------------------------------------- [STAGE 4] availability cache
+# Redis is an in-memory key-value store: reading a key takes ~0.1 ms and needs no
+# Postgres connection at all. We keep two keys per train:
+#   train:<id>:info       name, seats, fare, opening time (changes only on reset)
+#   train:<id>:available  how many seats are free right now (changes all the time)
+#
+# Postgres is still the SOURCE OF TRUTH. Booking still locks seat rows in Postgres.
+# The cache only answers "how many seats are left?" for people who are browsing. If
+# it's briefly wrong, the worst case is that someone is told "1 left" and then gets
+# "sold out" when they try to book. It can never cause a double booking.
+cache = redis.Redis.from_url(REDIS_URL, socket_timeout=0.5, socket_connect_timeout=0.5,
+                             decode_responses=True)
+
+# Add or subtract from the counter ONLY IF it is currently cached. If the key isn't
+# there (expired), creating it with INCRBY would start from 0 and store a nonsense
+# number like -1. A Lua script runs inside Redis in one go, so nothing can happen
+# between the EXISTS check and the INCRBY.
+_adjust_if_cached = cache.register_script(
+    "if redis.call('EXISTS', KEYS[1]) == 1 then"
+    "  return redis.call('INCRBY', KEYS[1], ARGV[1]) end"
+    " return nil"
+)
+
+
+def info_key(train_id: int) -> str:
+    return f"train:{train_id}:info"
+
+
+def avail_key(train_id: int) -> str:
+    return f"train:{train_id}:available"
+
+
+def cache_seats_changed(train_id: int, delta: int):
+    """Call AFTER the DB transaction commits: seats left changed by `delta`.
+
+    Why after? If we updated Redis first and the DB transaction then rolled back,
+    the cache would show a change that never happened.
+    Why not just delete the key? At 10:00 seats change dozens of times a second.
+    Deleting on every change would mean almost every search misses the cache and
+    goes to Postgres anyway (the exact load we're trying to remove).
+    """
+    try:
+        _adjust_if_cached(keys=[avail_key(train_id)], args=[delta])
+    except redis.RedisError as e:
+        # A cache problem must never break a booking. The 5 s TTL fixes the count soon.
+        print(f"cache: adjust failed: {e.__class__.__name__}", flush=True)
+
+
+def cache_forget(train_id: int):
+    """Drop the cached count; the next search reloads it from Postgres."""
+    try:
+        cache.delete(avail_key(train_id))
+    except redis.RedisError as e:
+        print(f"cache: delete failed: {e.__class__.__name__}", flush=True)
+
+
 # ---------------------------------------------------------------- [STAGE 2] hold sweeper
 def release_expired_holds():
     """Mark expired holds EXPIRED and give their seats back to the pool.
@@ -80,15 +144,23 @@ def release_expired_holds():
     # [STAGE 3] Borrow from the pool like everything else (no private connection).
     with pool.connection() as conn, conn.transaction():
         # Lock order: bookings first, then seats (same order as /pay, so no deadlock).
-        conn.execute(
+        cur = conn.execute(
             """WITH expired AS (
                    UPDATE bookings SET status = 'EXPIRED', updated_at = now()
                    WHERE status = 'HELD' AND hold_expires_at < now()
                    RETURNING id
                )
                UPDATE seats SET status = 'AVAILABLE', held_by_booking = NULL, held_until = NULL
-               WHERE status = 'HELD' AND held_by_booking IN (SELECT id FROM expired)"""
+               WHERE status = 'HELD' AND held_by_booking IN (SELECT id FROM expired)
+               RETURNING train_id"""
         )
+        trains = {row[0] for row in cur.fetchall()}
+    # [STAGE 4] Seats came back. Here we DELETE the cached count instead of adding to it:
+    # search already counts an expired hold as "available" before the sweeper runs, so
+    # +1 here could count the same seat twice. Reloading from Postgres is always right,
+    # and this happens rarely (not in the 10:00 rush), so the extra DB query is fine.
+    for train_id in trains:
+        cache_forget(train_id)
 
 
 def sweeper_loop():
@@ -146,8 +218,8 @@ def login(body: LoginIn):
 
 
 # ---------------------------------------------------------------- search
-@app.get("/trains/{train_id}/availability")
-def availability(train_id: int):
+def load_availability_from_db(train_id: int):
+    """The Stage 3 search: train details + COUNT(*) from Postgres."""
     with pool.connection() as db:  # [STAGE 3]
         train = db.execute(
             "SELECT name, tatkal_seats, fare, booking_opens_at FROM trains WHERE id = %s",
@@ -155,23 +227,63 @@ def availability(train_id: int):
         ).fetchone()
         if not train:
             raise HTTPException(404, "no such train")
-        # [NAIVE] COUNT(*) straight from the main DB on every search. No caching.
         # [STAGE 2] Seats whose hold has expired count as available again.
         available = db.execute(
             """SELECT count(*) FROM seats WHERE train_id = %s
                AND (status = 'AVAILABLE' OR (status = 'HELD' AND held_until < now()))""",
             (train_id,),
         ).fetchone()[0]
-    opens_at = train[3]
+    info = {"name": train[0], "tatkal_seats": train[1], "fare": train[2],
+            "opens_at": train[3].timestamp()}
+    return info, available
+
+
+@app.get("/trains/{train_id}/availability")
+def availability(train_id: int):
+    # [STAGE 4] CACHE-ASIDE: look in Redis first; only on a miss ask Postgres, then
+    # put the answer in Redis for the next people. During the rush, one DB query
+    # every 5 s answers thousands of searches.
+    info, available, source = None, None, "db"
+    try:
+        info, available = cache.pipeline().hgetall(info_key(train_id)).get(avail_key(train_id)).execute()
+        info = info or None
+        source = "cache"
+    except redis.RedisError as e:
+        # Redis down? Searches still work, just slower (straight from Postgres).
+        print(f"cache: read failed: {e.__class__.__name__}", flush=True)
+
+    if not info or available is None:
+        source = "db"
+        db_info, db_available = load_availability_from_db(train_id)
+        try:
+            # SET ... NX: only if nobody else filled it in meanwhile. If a booking has
+            # already adjusted a fresher value, we don't overwrite it with our older count.
+            # The TTL means even a wrong value disappears within 5 s.
+            pipe = cache.pipeline()
+            pipe.hset(info_key(train_id), mapping=db_info).expire(info_key(train_id), 60)
+            pipe.set(avail_key(train_id), db_available, nx=True, ex=CACHE_TTL_SECONDS)
+            pipe.execute()
+        except redis.RedisError:
+            pass
+        info, available = db_info, db_available
+
+    try:  # hit/miss counters, read by report.py
+        cache.incr("stats:cache_hit" if source == "cache" else "stats:cache_miss")
+    except redis.RedisError:
+        pass
+
+    opens_at = datetime.fromtimestamp(float(info["opens_at"]), timezone.utc)
     return {
         "train_id": train_id,
-        "name": train[0],
-        "tatkal_seats": train[1],
-        "fare": train[2],
-        "available": available,
+        "name": info["name"],
+        "tatkal_seats": int(info["tatkal_seats"]),
+        "fare": int(info["fare"]),
+        # A counter adjusted by +1/-1 can be briefly off; never show a negative number.
+        "available": max(0, int(available)),
         "booking_opens_at": opens_at.isoformat(),
         "booking_opens_at_epoch": opens_at.timestamp(),
         "is_open": datetime.now(timezone.utc) >= opens_at,
+        "source": source,  # [STAGE 4] "cache" or "db", to see the cache working
     }
 
 
@@ -229,6 +341,8 @@ def create_booking(body: BookIn, user_id: int = Depends(current_user)):
             )
         # Commit happens here: the lock is released, and the seat is now HELD, so
         # other people's SELECT above will no longer match it.
+    # [STAGE 4] One fewer seat left. Updated only now, after the commit succeeded.
+    cache_seats_changed(body.train_id, -1)
     return {"booking_id": booking_id, "seat_no": seat_no, "status": "HELD",
             "hold_expires_at": expires.isoformat()}
 
@@ -270,6 +384,7 @@ def record_payment_result(booking_id: int, train_id: int, seat_no: int, paid: bo
                        WHERE train_id = %s AND seat_no = %s""",
                     (train_id, seat_no),
                 )
+                return "PAYMENT_FAILED_SEAT_RELEASED"  # [STAGE 4] the caller updates the cache
             return "PAYMENT_FAILED"
 
         if not still_mine:
@@ -366,6 +481,13 @@ def pay(booking_id: int, user_id: int = Depends(current_user)):
         print(f"pay {booking_id}: COULD NOT RECORD RESULT (paid={paid})", flush=True)
         raise HTTPException(503, "payment result is being processed; check your booking later")
 
+    # [STAGE 4] Cache updates, after the commit:
+    #  - payment failed and we released the seat -> one more seat left (+1)
+    #  - CONFIRMED: the seat goes HELD -> BOOKED. It was already not available, so
+    #    "seats left" doesn't change and there is nothing to update.
+    if outcome == "PAYMENT_FAILED_SEAT_RELEASED":
+        cache_seats_changed(train_id, +1)
+        outcome = "PAYMENT_FAILED"
     if outcome == "PAYMENT_FAILED":
         raise HTTPException(402, "payment failed")
     if outcome == "HOLD_LOST":
@@ -401,6 +523,8 @@ def reset(body: ResetIn):
         db.execute("TRUNCATE bookings, payment_ledger, sessions, users RESTART IDENTITY CASCADE")
         db.execute("UPDATE seats SET status = 'AVAILABLE', held_by_booking = NULL, held_until = NULL")
         db.execute("UPDATE trains SET booking_opens_at = %s", (opens_at,))
+    # [STAGE 4] Every seat changed, and so did the opening time: wipe the cache.
+    cache.flushdb()
     return {"booking_opens_at": opens_at.isoformat()}
 
 

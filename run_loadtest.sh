@@ -2,6 +2,7 @@
 # Runs the full experiment:
 #   reset the DB -> open the window in 45s -> 5,000 users pile in -> audit the DB.
 # [STAGE 3] Also records peak Postgres connections and counts DB errors / 503s in the app log.
+# [STAGE 4] Also samples cache staleness (Redis seats-left vs Postgres) during the run.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -9,7 +10,7 @@ USERS="${USERS:-5000}"
 SPAWN_RATE="${SPAWN_RATE:-250}"     # users/sec; 5000 users take 20s to spawn
 OPENS_IN="${OPENS_IN:-45}"          # window opens after everyone has spawned and logged in
 RUN_TIME="${RUN_TIME:-3m}"
-STAGE="${STAGE:-stage3}"            # names the output files in results/
+STAGE="${STAGE:-stage4}"            # names the output files in results/
 
 mkdir -p results   # load test output folder (git-ignored)
 echo ">> Resetting DB; Tatkal window opens in ${OPENS_IN}s"
@@ -30,6 +31,10 @@ listen_drops() {
 }
 DROPS_BEFORE=$(listen_drops)
 
+# [STAGE 4] Compare Redis "seats left" with the real DB count every 0.5 s (exits by itself).
+docker compose exec -T app python cache_drift.py 210 > "results/${STAGE}_cache_drift.txt" 2>&1 &
+DRIFT=$!
+
 echo ">> Starting ${USERS} users (spawn rate ${SPAWN_RATE}/s) for ${RUN_TIME}"
 docker compose --profile loadtest run --rm locust \
   -f locustfile.py --host http://app:8000 \
@@ -47,6 +52,10 @@ PEAK=$(cut -d'|' -f2 "results/${STAGE}_dbconns.txt" | grep -E '^[0-9]+$' | sort 
   echo "App log 500 responses:             $(docker compose logs app --since "$LOG_SINCE" 2>&1 | grep -c '" 500' || true)"
   echo "TCP connections dropped at the app's front door (listen queue full): $(( $(listen_drops) - DROPS_BEFORE ))"
 } | tee "results/${STAGE}_server.txt"
+
+echo ">> Waiting for the cache drift monitor to finish"
+wait "$DRIFT" || true
+tail -3 "results/${STAGE}_cache_drift.txt"
 
 echo ">> Auditing the database"
 docker compose exec -T app python report.py | tee results/${STAGE}_audit.txt

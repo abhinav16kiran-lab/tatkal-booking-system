@@ -7,10 +7,11 @@ Tatkal seats. This project rebuilds that problem in stages:
 |---|---|
 | 1 (tag `stage-1`) | A naive version that *will* break, so we can measure exactly how |
 | 2 (tag `stage-2`) | Fix double booking: seat locking, a unique constraint, 5-minute seat holds |
-| **3 (current)** | Fix database connection exhaustion: a connection pool + short transactions |
-| 4+ | Fix the remaining problems one at a time (plan: [ROADMAP.md](ROADMAP.md)) |
+| 3 (tag `stage-3`) | Fix database connection exhaustion: a connection pool + short transactions |
+| **4 (current)** | Take searches off the database: Redis cache for seat availability |
+| 5+ | Fix the remaining problems one at a time (plan: [ROADMAP.md](ROADMAP.md)) |
 
-To see an older stage: `git checkout stage-2` (or `stage-1`) (then `docker compose down -v && docker compose up -d --build`).
+To see an older stage: `git checkout stage-3` (or `stage-2`, `stage-1`) (then `docker compose down -v && docker compose up -d --build`).
 
 ## What's in the box
 
@@ -25,6 +26,7 @@ results/      Created by each run (CSV stats, HTML report, audit); git-ignored
 
 ```
  5,000 users ──► app (FastAPI, 4 workers, 20 pooled DB connections each) ──► Postgres (max 100 connections)
+                        ├──► Redis (cached "seats left", 5 s TTL)
                         │
                         └──► payment (fake bank, 2 workers) ──► payment_ledger table
 ```
@@ -51,8 +53,9 @@ curl localhost:8000/bookings/<id> -H "Authorization: Bearer <token>"
 
 # Smaller or bigger runs:
 USERS=500 SPAWN_RATE=100 ./run_loadtest.sh
-# Output files are named by STAGE (default stage3): results/stage3.html, results/stage3_audit.txt,
-# results/stage3_server.txt (peak DB connections, DB errors, dropped connections)
+# Output files are named by STAGE (default stage4): results/stage4.html, results/stage4_audit.txt,
+# results/stage4_server.txt (peak DB connections, DB errors, dropped connections),
+# results/stage4_cache_drift.txt (Redis vs Postgres seats-left, every 0.5 s)
 STAGE=my-experiment ./run_loadtest.sh
 
 # 4. Audit the database at any time
@@ -68,7 +71,7 @@ docker compose down -v && docker compose up -d --build
 The script resets the DB and schedules the booking window 45 s in the future.
 Locust spawns all 5,000 users during that time; they log in and wait. When the
 clock hits the opening time, they all fire at once. After the run, open
-`results/stage3.html` in a browser for graphs.
+`results/stage4.html` in a browser for graphs.
 
 Postgres is exposed on **localhost:5433** (5432 was taken by a local Postgres).
 Base images come from `public.ecr.aws/docker/library/...`, an official mirror of
@@ -426,5 +429,166 @@ seats". → **Stage 4: cache availability in Redis.**
 
 1. Every search hits the DB → slow, and competes with bookings (Stage 4)
 2. All 5,000 users hit the system in the same second → front-door drops (Stage 5)
+3. The 5 s bank timeout can still charge someone without a ticket; no refunds (Stage 6)
+4. No limit on how often one user or bot can call us (Stage 8)
+
+## Stage 4: Redis cache for seat availability
+
+**Only the search path changed.** Searches now read "seats left" from Redis
+instead of running `COUNT(*)` on Postgres. Booking and payment still lock seats
+in Postgres exactly as in Stages 2–3. Changed code is marked `[STAGE 4]` in
+`app/main.py`, `app/report.py`, `app/cache_drift.py`, `docker-compose.yml` and `run_loadtest.sh`.
+
+### The problem, in simple words
+
+Every search asked Postgres to count the free seats. At 10:00, thousands of
+people search again and again, and each search borrowed one of the precious
+pooled connections. Those same connections are needed by the people actually
+booking and paying. **Browsers were competing with buyers.** And the answer
+was almost always the same number as a moment ago.
+
+### The fix
+
+**1. A cache: "seats left" lives in Redis.** Redis is a small in-memory
+database: reading a key takes about 0.1 ms and needs no Postgres connection.
+
+```
+search ──► Redis has train:12951:available?  ── yes ──► answer (no Postgres at all)
+                     │ no (first search, or the 5 s timer ran out)
+                     └──► ask Postgres COUNT(*) once ──► store it in Redis for 5 s ──► answer
+```
+
+This pattern is called **cache-aside**: the app looks in the cache first, and
+only on a miss goes to the real database and fills the cache for the next people.
+
+**2. Keep the number right when seats change.** A cache that's never updated
+lies. Every place a seat changes now updates Redis, **after** the Postgres
+transaction has committed:
+
+| Event | Seats left | What we do to the cache |
+|---|---|---|
+| Someone books (seat AVAILABLE → HELD) | −1 | `DECR` the count |
+| Payment fails, seat released (HELD → AVAILABLE) | +1 | `INCR` the count |
+| Payment succeeds (HELD → BOOKED) | no change (a held seat already wasn't "left") | nothing |
+| Sweeper releases expired holds | +N | **delete** the key; next search reloads from Postgres |
+| Admin reset | everything | wipe the cache |
+
+Why **after** the commit? If we changed Redis first and the database transaction
+then failed, the cache would show a booking that never happened.
+
+Why update (`DECR`) rather than delete on every booking? At 10:00 a seat is
+taken every few milliseconds. Deleting the key each time would make almost every
+search miss and go to Postgres anyway, the exact load we're removing. (For the
+sweeper we *do* delete: it's rare, and adding +1 could double-count a seat
+whose hold had already expired.)
+
+The `INCR`/`DECR` only happens **if the key exists** (a 3-line Lua script, run
+atomically inside Redis). Otherwise, decrementing a missing key would create a
+nonsense value of −1.
+
+**3. Postgres is still the boss.** The cache only answers "how many seats are
+left?" for people browsing. Booking still locks the seat row in Postgres
+(Stage 2). So a wrong cache can, at worst, show "1 left" to someone who then
+gets "sold out". It **cannot** cause a double booking.
+
+If Redis goes down, search simply falls back to Postgres (slower, still correct).
+
+### Cache staleness, explained
+
+"Stale" means the cache shows an old value. It can happen here in three ways:
+
+1. **The tiny gap after a commit.** A booking commits in Postgres, then updates
+   Redis a fraction of a millisecond later. Anyone reading in between sees one
+   seat too many.
+2. **A race when refilling.** Search A reads `COUNT(*) = 50` from Postgres. Before A
+   writes 50 to Redis, a booking commits, and its `DECR` is skipped because the
+   key doesn't exist yet. A then stores 50, though the truth is 49. We
+   reduce this by writing with `SET ... NX` (don't overwrite a value someone else
+   already put there), but it can't be fully ruled out.
+3. **A bug or a crash** between the commit and the Redis update.
+
+The safety net for all three is the **5-second TTL**: every cached count is
+thrown away after 5 s and reloaded from Postgres. **A wrong number can never live
+longer than 5 seconds.** That's the trade: searches may be up to 5 s out of date,
+in exchange for not hitting the database.
+
+**Measured:** `cache_drift.py` compared Redis with Postgres every 0.5 s during each run.
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Samples where cache ≠ DB | 1 | 1 |
+| Size of that difference | +5 seats | +2 seats |
+| When | in the first second of the rush, while ~50 seats/s were being taken | same |
+
+Both mismatches are type 1: in the busiest second, the cache was a few
+milliseconds behind Postgres, so it showed a few seats too many. A second later
+they matched again, and they matched in every other sample. (The two reads aren't
+taken at the exact same instant, so part of that gap may just be the measurement.)
+
+### Stage 4 results: compared with all previous stages
+
+Same test: 5,000 users, 100 seats, same laptop, two runs per stage.
+
+| | Stage 1 | Stage 2 | Stage 3 | **Stage 4** |
+|---|---|---|---|---|
+| **Seats sold** (of 100) | 655–726 tickets, but only 17–18 real seats (oversold) | 39–44 | 100 | **99–100** (see below) |
+| Window opening → last ticket confirmed | – | – | 9.8–10.0 s | **8.7–9.6 s** |
+| **Double bookings** | 17–20 seats | 0 | 0 | **0** |
+| **Paid but no seat** | 0 (but ~700 paid for a shared seat) | 0 | 0 | **0** |
+| **Failed requests** | 48–50% | 26–27% | 19–20% | **19–20%** (all front-door drops) |
+| **DB errors** ("too many clients") | ~9,300 | ~2,900 | 0 | **0** |
+| **Searches that reached Postgres** | all (~13,000) | all (~8,000) | all (~8,900) | **35–48** (99.5–99.7% served by Redis) |
+| **Search time**: median / max | 2.3–3.5 s / 30–38 s | 5.6–6.1 s / 18–20 s | 2.8–3.5 s / 6.8–7.6 s | **2.7–2.9 s / 6.4–7.1 s** |
+| **Booking time**: median / max | 0.3 s / 1.2 s | 0.5 s / 1.1 s | 0.15–0.16 s / 0.67–0.94 s | **0.14–0.15 s / 0.65–0.75 s** |
+| **Slowest 5%** (p95, all requests) | 22–25 s | 14–16 s | 5.2–5.7 s | **4.7–5.1 s** |
+| Peak Postgres connections | 100 (limit hit) | 100 (limit hit) | 91 | 92 |
+
+Raw files: `results/stage4*`. A third run (`results/stage4_cpu_sampled*`) was
+done while sampling container CPU with `docker stats`. That sampling itself
+slowed the laptop down (even login got 10× slower), so it's left out of the table.
+
+### What the cache did, in simple words
+
+- **Postgres stopped answering searches.** ~8,900 `COUNT(*)` queries per rush
+  became ~45, one every 5 seconds or so, when the cached value expires. 99.6% of
+  searches never touched the database. That's the point of a cache: the
+  database's time is saved for the bookings that actually matter.
+- **But search didn't get much faster for users.** Median 2.8–3.5 s → 2.7–2.9 s.
+  That's an important result: it proves **the database was not what searchers
+  were waiting for**. During the CPU-sampled run, the app used about 1 core
+  out of 4, Postgres ~10% and Redis ~7%. Nothing was busy. Searchers were waiting
+  at the **front door**: the app's TCP listen queue overflowed again (3,139 and
+  4,031 dropped connections, matching the 3,720 and 3,930 failed searches). A
+  dropped connection is retried by the client after 1 s, then 3 s, then 7 s,
+  and those retries are what the 3–7 s search times are made of.
+
+### Why one seat went unsold in 2 of 3 runs
+
+In two runs, the train ended with 99 seats sold and 1 empty. The cache wasn't
+lying: `cache_drift.py` shows Redis and Postgres both saying "1 left" from the
+moment the seat came back. What happened (run 2): 9.0 s after opening, someone's
+**payment was declined**, and seat 33 was released. But the last booking attempt
+had been made 2.2 s earlier. Every simulated user had already seen "0 seats
+left" (true at the time, since all seats were held) and gone home. Nobody was
+left to buy it. (A seat released at 5 s, while people were still around, was re-sold within a second.)
+
+In Stage 3 this didn't happen, probably by luck of timing: the last declines came
+while people were still searching. It points to a real design gap: **"0 seats left right now" is not
+the same as "sold out"**. While seats are on hold, some will come back. The
+waiting room in Stage 5 handles this: people stay in line until the seats are
+truly gone (all BOOKED), not just held.
+
+### What Stage 4 revealed: the next bottleneck
+
+The database is now calm. What breaks is the **arrival itself**: 5,000 people
+open a brand-new connection in the same instant, the front door can only queue
+a few thousand, and the rest are dropped or delayed. Every request that does get
+in is handled quickly. → **Stage 5: a virtual waiting room**: let everyone
+in line, but only a fixed number into booking at a time.
+
+### Still broken (for later stages)
+
+1. All 5,000 users hit the system in the same second → front-door drops, slow first response (Stage 5)
+2. "0 left right now" makes people leave even though held seats may come back (Stage 5)
 3. The 5 s bank timeout can still charge someone without a ticket; no refunds (Stage 6)
 4. No limit on how often one user or bot can call us (Stage 8)
