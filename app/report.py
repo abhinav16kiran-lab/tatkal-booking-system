@@ -3,6 +3,7 @@ Post-test audit. Reads the database directly and answers:
   1. Did any seat get booked twice?
   2. Did anyone pay but not get a seat?
   3. [STAGE 2] Are any bookings stuck, or seats left empty?
+  [STAGE 3] Also counts bookings stuck in PAYING (bank answered, result never saved).
 Run:  docker compose exec app python report.py
 """
 import os
@@ -23,9 +24,12 @@ next_release = q("SELECT min(held_until) FROM seats WHERE status = 'HELD' AND he
 # Stuck = a booking that is still waiting but can never finish:
 #   Stage 1's PENDING_PAYMENT (no expiry), or a HELD booking past its expiry
 #   that the sweeper hasn't cleaned yet (should drop to 0 within ~15 s).
+# [STAGE 3] ...or a PAYING booking older than a minute: the bank call takes at most
+#   5 s, so it means we never managed to save the bank's answer.
 stuck = q("""SELECT count(*) FROM bookings
              WHERE status = 'PENDING_PAYMENT'
-                OR (status = 'HELD' AND hold_expires_at < now() - interval '30 seconds')""")[0][0]
+                OR (status = 'HELD' AND hold_expires_at < now() - interval '30 seconds')
+                OR (status = 'PAYING' AND updated_at < now() - interval '1 minute')""")[0][0]
 users = q("SELECT count(*) FROM users")[0][0]
 by_status = q("SELECT status, count(*) FROM bookings GROUP BY status ORDER BY status")
 confirmed = q("SELECT count(*) FROM bookings WHERE status = 'CONFIRMED'")[0][0]
@@ -54,6 +58,15 @@ confirmed_unpaid = q("""
     WHERE b.status = 'CONFIRMED' AND NOT EXISTS (
         SELECT 1 FROM payment_ledger p WHERE p.booking_id = b.id AND p.status = 'SUCCESS')
 """)[0][0]
+
+# [STAGE 3] How fast did the train sell out? Seconds from window opening to the last
+# seat being held / the last ticket being confirmed.
+timing = q("""SELECT extract(epoch FROM max(b.created_at) - t.booking_opens_at),
+                     extract(epoch FROM max(b.updated_at) FILTER (WHERE b.status = 'CONFIRMED')
+                                     - t.booking_opens_at)
+              FROM bookings b JOIN trains t ON t.id = b.train_id
+              GROUP BY t.booking_opens_at""")
+fmt = lambda x: "-" if x is None else f"{float(x):.1f} s"  # noqa: E731
 
 line = "-" * 60
 print(line)
@@ -86,3 +99,7 @@ print(f"    Seats on a live 5-min hold : {seats_held_live}"
       + (f"  (next one released at {next_release:%H:%M:%S} UTC)" if next_release else ""))
 print(f"    Stuck bookings             : {stuck}")
 print(line)
+if timing:
+    print(f"Window open -> last booking    : {fmt(timing[0][0])}")
+    print(f"Window open -> last CONFIRMED  : {fmt(timing[0][1])}")
+    print(line)

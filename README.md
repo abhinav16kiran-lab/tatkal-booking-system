@@ -6,10 +6,11 @@ Tatkal seats. This project rebuilds that problem in stages:
 | Stage | Goal |
 |---|---|
 | 1 (tag `stage-1`) | A naive version that *will* break, so we can measure exactly how |
-| **2 (current)** | Fix double booking: seat locking, a unique constraint, 5-minute seat holds |
-| 3+ | Fix the remaining problems one at a time |
+| 2 (tag `stage-2`) | Fix double booking: seat locking, a unique constraint, 5-minute seat holds |
+| **3 (current)** | Fix database connection exhaustion: a connection pool + short transactions |
+| 4+ | Fix the remaining problems one at a time (plan: [ROADMAP.md](ROADMAP.md)) |
 
-To see an older stage: `git checkout stage-1` (then `docker compose down -v && docker compose up -d --build`).
+To see an older stage: `git checkout stage-2` (or `stage-1`) (then `docker compose down -v && docker compose up -d --build`).
 
 ## What's in the box
 
@@ -23,7 +24,7 @@ results/      Created by each run (CSV stats, HTML report, audit); git-ignored
 ```
 
 ```
- 5,000 users ──► app (FastAPI, 4 workers) ──► Postgres (max 100 connections)
+ 5,000 users ──► app (FastAPI, 4 workers, 20 pooled DB connections each) ──► Postgres (max 100 connections)
                         │
                         └──► payment (fake bank, 2 workers) ──► payment_ledger table
 ```
@@ -50,7 +51,8 @@ curl localhost:8000/bookings/<id> -H "Authorization: Bearer <token>"
 
 # Smaller or bigger runs:
 USERS=500 SPAWN_RATE=100 ./run_loadtest.sh
-# Output files are named by STAGE (default stage2): results/stage2.html, results/stage2_audit.txt
+# Output files are named by STAGE (default stage3): results/stage3.html, results/stage3_audit.txt,
+# results/stage3_server.txt (peak DB connections, DB errors, dropped connections)
 STAGE=my-experiment ./run_loadtest.sh
 
 # 4. Audit the database at any time
@@ -66,7 +68,7 @@ docker compose down -v && docker compose up -d --build
 The script resets the DB and schedules the booking window 45 s in the future.
 Locust spawns all 5,000 users during that time; they log in and wait. When the
 clock hits the opening time, they all fire at once. After the run, open
-`results/stage2.html` in a browser for graphs.
+`results/stage3.html` in a browser for graphs.
 
 Postgres is exposed on **localhost:5433** (5432 was taken by a local Postgres).
 Base images come from `public.ecr.aws/docker/library/...`, an official mirror of
@@ -82,7 +84,7 @@ Docker Hub, because pulls from Docker Hub hung on the machine this was built on.
 
 ## Stage 1 design decisions (and why they're naive)
 
-Decisions 2–4 are fixed in Stage 2 (see below); the rest are still naive.
+Decisions 2–4 are fixed in Stage 2 and decision 1 in Stage 3 (see below); the rest are still naive.
 Every one of these is a deliberate Stage 1 choice, marked `[NAIVE]` in `app/main.py`.
 
 1. **A new DB connection per request, held for the whole request.** Opening a
@@ -290,3 +292,139 @@ thing to fix.
 3. The bank call is synchronous with a 5 s timeout → can still charge someone
    without confirming (and "hold lost during payment" has no refund yet)
 4. No limit on how many users hit the system at once (no queue / rate limiting)
+
+## Stage 3: connection pool + short transactions
+
+**Only database connection handling changed.** Seat locking and holds (Stage 2)
+are untouched, there's still no cache, and the load test is the same. Changed
+code is marked `[STAGE 3]` in `app/main.py`, `app/report.py` and `run_loadtest.sh`.
+
+### The problem, in simple words
+
+Postgres lets at most **100** programs talk to it at once (100 "connections").
+Until now, every request opened a **brand-new** connection and kept it until the
+request was completely finished. The worst case was `/pay`: it kept its
+connection the whole time it waited 1–3 seconds for the bank, doing nothing with
+it. With 4 workers × 40 threads, the app wanted up to 160 connections. Postgres
+said `sorry, too many clients already` thousands of times, and users got 500 errors.
+
+In Stage 2 this cost us real sales: **56–61 people held a seat, but their
+payment request crashed**, so those seats went unsold.
+
+### The three fixes
+
+**1. A connection pool.** Each of the 4 app workers opens **20 connections once,
+at startup**, and keeps them. A request *borrows* one, uses it for a few
+milliseconds, and gives it back:
+
+```python
+with pool.connection() as db:      # borrow
+    db.execute(...)
+# <- returned to the pool here, ready for the next request
+```
+
+Think of a library. Instead of printing a new book for every reader (slow) and
+running out of paper (Postgres' 100 limit), it owns 20 copies and lends them
+out. 20 copies serve thousands of readers, as long as nobody takes one home.
+
+4 workers × 20 = 80 connections, plus 10 for the bank (2 workers × 5) = 90. **The app can no
+longer go over 100, whatever the crowd does.** If all 20 of a worker's connections
+are busy, a request waits up to 2 seconds for one to come back, and then gets a
+polite `503 Server busy, retry` instead of a crash. (In both test runs, nobody ever waited that long.)
+
+**2. Short transactions: never hold a connection while waiting for the bank.**
+`/pay` is now three steps, and only steps 1 and 3 borrow a connection:
+
+```
+Step 1  [DB, ~5 ms]   check you still hold the seat, mark booking PAYING, commit, give connection back
+Step 2  [no DB]       call the bank, wait 1-3 s
+Step 3  [DB, ~5 ms]   borrow again: CONFIRMED (seat BOOKED) or PAYMENT_FAILED (seat freed)
+```
+
+Before, 80 people paying at once kept 80 connections busy for seconds, doing
+nothing. Now a connection is busy for ~10 ms per payment. The other 99% of the
+time it can serve someone else. The same rule applies everywhere: the login check
+(`current_user`) borrows a connection for one query and returns it immediately,
+instead of keeping it for the rest of the request.
+
+A bonus: because step 1 marks the booking `PAYING`, a second click on Pay while
+the first payment is still running gets `409 booking is PAYING`, so it can't
+start a second charge. (Tested by hand.)
+
+**3. Retry the confirm step.** Once the bank has said "SUCCESS", the money is
+gone, and that can't be undone. So step 3 must not give up just because the
+database was busy for a moment. It tries **up to 5 times**, waiting a bit
+longer each time (0.2 s, 0.4 s, 0.8 s, 1.6 s). The step is safe to repeat: it
+locks the booking and does nothing if an earlier attempt already saved the
+result. If all 5 attempts fail (the DB is down for ~10 s), the booking stays
+`PAYING` and the seat stays reserved for that person. `report.py` flags it as
+stuck, and Stage 6's reconciliation job will fix it.
+
+*Honest note:* in both test runs the pool never ran dry, so the retry never
+actually fired (`record attempt ... failed` appears 0 times in the logs). It's a
+safety net for when the DB really fails. Stage 12 (chaos testing) will trip it
+on purpose.
+
+### Stage 3 results: compared with Stages 1 and 2
+
+Same test: 5,000 users, 100 seats, same laptop, two runs.
+
+| | Stage 1 | Stage 2 | **Stage 3** |
+|---|---|---|---|
+| **Seats sold** (paid + confirmed, of 100) | 655–726 tickets, but only 17–18 real seats (oversold) | 39–44 | **100 / 100** (both runs) |
+| Time from window opening to last ticket confirmed | – | – | **9.8–10.0 s** |
+| **Double bookings** (seats with >1 confirmed owner) | 17–20 seats | 0 | **0** |
+| **Paid but no seat** (bank SUCCESS, booking not confirmed) | 0 (but ~700 paid for a shared seat) | 0 | **0** |
+| Stuck bookings | 813–906 | 0 | **0** |
+| **Failed requests** | 48–50% | 26–27% | **19–20%** (all of them front-door drops, see below) |
+| **DB errors** ("too many clients") | ~9,300 | ~2,900 | **0** |
+| Peak Postgres connections | 100 (limit hit, ~160 wanted) | 100 (limit hit) | **91** (80 app + 10 bank + 1 monitor) |
+| 500 errors from the app | thousands | thousands | **0** |
+| Failed book / pay requests | 1,851 / 889 | 238 / 61 | **0 / 0** |
+| **Search time**: median / max | 2.3–3.5 s / 30–38 s | 5.6–6.1 s / 18–20 s | **2.8–3.5 s / 6.8–7.6 s** |
+| **Booking time**: median / max | 0.3 s / 1.2 s | 0.5 s / 1.1 s | **0.15–0.16 s / 0.67–0.94 s** |
+| Pay time: median | 0.4 s | 0.7 s | 3.0–3.1 s (see below) |
+| **Slowest 5%** (p95, all requests) | 22–25 s | 14–16 s | **5.2–5.7 s** |
+
+Raw files: `results/stage3*` (`_audit.txt`, `_server.txt`, `_dbconns.txt`, `.html`).
+
+### What each fix did, in simple words
+
+- **The pool → zero database errors.** The number of connections now has a hard
+  ceiling (91 at peak) instead of spiking past 100. Not a single `too many
+  clients`, not a single 500. Every book and pay request succeeded.
+- **Short transactions → every held seat got paid for.** In Stage 2, payments
+  crashed because they couldn't get a connection. Now all ~110 payments reached
+  the bank, 100 succeeded, the ~10 declined seats were released and re-sold
+  immediately, and **the train sold out completely in about 10 seconds.**
+- **Why "pay" looks slower (0.7 s → 3 s):** it isn't. In Stage 2 most pay
+  requests failed in under a second with a 500 error *before* reaching the bank.
+  Now they all reach the bank, which takes 1–3 s by design. Slower, but correct.
+- **The whole system got faster** (p95 from 14–16 s down to ~5.5 s), because
+  requests no longer wait around for connections that are being wasted on the bank.
+
+### What Stage 3 revealed: the next bottlenecks
+
+**1. The front door is now the weakest part.** All 3,800–3,900 failed requests
+are searches with status `0`: the connection was dropped before the app even saw
+it. The app container's kernel counter agrees: **3,862 connections dropped because the
+listen queue was full** (`results/stage3_run2_server.txt`). Why: users logged in
+~45 s before 10:00, and the server closes idle connections after 5 s. So at
+10:00:00, 5,000 users all open a **brand-new** connection in the same instant.
+The kernel keeps a waiting line of up to 4,096 not-yet-accepted connections; the overflow
+is dropped. Stage 2 had the same hidden problem (its 2,664 `search 0` errors).
+Nothing reached the database, so this isn't a Stage 3 problem; it's what the
+**waiting room (Stage 5)** is for: don't let 5,000 people through the door at once.
+
+**2. Search is still the slowest thing** (median ~3 s, against milliseconds when
+idle). Every search runs `COUNT(*)` on Postgres and now has to wait its turn for
+a pooled connection, competing with the bookings that actually matter. After the
+train sells out (10 s), thousands of people keep searching just to be told "0
+seats". → **Stage 4: cache availability in Redis.**
+
+### Still broken (for later stages)
+
+1. Every search hits the DB → slow, and competes with bookings (Stage 4)
+2. All 5,000 users hit the system in the same second → front-door drops (Stage 5)
+3. The 5 s bank timeout can still charge someone without a ticket; no refunds (Stage 6)
+4. No limit on how often one user or bot can call us (Stage 8)
