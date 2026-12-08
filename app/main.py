@@ -14,7 +14,10 @@ that are still weak; comments tagged [STAGE 2] mark the double-booking fixes:
 [STAGE 4] marks the seat-availability cache:
   7. searches read "seats left" from Redis, not Postgres (cache-aside, 5 s TTL)
   8. every change to a seat updates the cached count AFTER the DB commits
-Everything else (no queue, no rate limits) is still deliberately naive.
+[STAGE 5] marks the virtual waiting room:
+  9. at 10:00 users join a line in Redis and get a position number
+ 10. only QUEUE_ADMIT_LIMIT users at a time may book; the rest wait (Redis only)
+Everything else (no rate limits, no refunds) is still deliberately naive.
 """
 import os
 import secrets
@@ -51,7 +54,12 @@ REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 # we forgot to update it somewhere. Limits how long a wrong number can be shown.
 CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "5"))
 
-app = FastAPI(title="Tatkal Booking - Stage 4 (Redis cache for seat availability)")
+# [STAGE 5] How many people may be inside the booking area at once, and how long
+# an admitted person has to book before their turn expires and passes on.
+QUEUE_ADMIT_LIMIT = int(os.environ.get("QUEUE_ADMIT_LIMIT", "200"))
+ADMIT_SECONDS = int(os.environ.get("ADMIT_SECONDS", "60"))
+
+app = FastAPI(title="Tatkal Booking - Stage 5 (virtual waiting room)")
 
 # ---------------------------------------------------------------- [STAGE 3] connection pool
 # Opening a Postgres connection takes several ms and a new server process. Before,
@@ -177,6 +185,7 @@ def start_sweeper():
     pool.open(wait=True)  # [STAGE 3] open all pooled connections before taking traffic
     # Each of the 4 workers runs one. Harmless: the UPDATE is safe to run twice.
     threading.Thread(target=sweeper_loop, daemon=True).start()
+    # [STAGE 5] Admitting people from the queue is done by the separate admitter service.
 
 
 # ---------------------------------------------------------------- database
@@ -287,6 +296,196 @@ def availability(train_id: int):
     }
 
 
+# ---------------------------------------------------------------- [STAGE 5] virtual waiting room
+# At 10:00 everyone joins a LINE (in Redis) and gets a position number. Only
+# QUEUE_ADMIT_LIMIT people at a time are "admitted" and may book. Everyone else
+# waits, polling GET /queue/status, which only reads Redis: no Postgres, no locks.
+# When an admitted person finishes (paid, declined, sold out, or gave up), the next
+# person in line is let in.
+#
+# Redis keys, per train T:
+#   q:T:seq          counter handing out position numbers 1, 2, 3, ...
+#   q:T:line         sorted set: users still waiting, ordered by position
+#   q:T:admitted     sorted set: users allowed to book, scored by when that permission expires
+#   q:T:pos          hash user -> position     (one position per user, ever)
+#   q:T:done         set: users who had their turn and finished
+#   q:T:joined_at / q:T:admitted_at   hash user -> time in ms (for wait-time stats)
+#   q:tok:<token>    which user + train a queue token belongs to
+#   train:T:summary  seats available / held, refreshed from Postgres every 0.5 s
+#   q:T:sold_out_at  when we first saw "no seats free and none on hold" (truly sold out)
+
+def qkey(train_id: int, name: str) -> str:
+    return f"q:{train_id}:{name}"
+
+
+# Join the line. Atomic (a Lua script runs inside Redis in one go), so two clicks
+# from the same user, or two users at the same instant, can't get the same number.
+_join_script = cache.register_script("""
+local existing = redis.call('HGET', KEYS[3], ARGV[1])
+if existing then return tonumber(existing) end
+local pos = redis.call('INCR', KEYS[1])
+redis.call('HSET', KEYS[3], ARGV[1], pos)
+redis.call('ZADD', KEYS[2], pos, ARGV[1])
+redis.call('HSET', KEYS[4], ARGV[1], ARGV[2])
+return pos
+""")
+
+# Let the next people in. Also atomic: 4 app workers run this at the same time,
+# and together they must never admit more than the limit.
+#   0. once the train is truly sold out, admit nobody (there's nothing left to book);
+#      and while every seat is taken or on hold, admit nobody NEW either: the people
+#      already inside get first go at any seat that comes back
+#   1. forget admissions that expired (people who were let in but went quiet)
+#   2. free slots = limit - currently admitted
+#   3. move that many people from the front of the line to "admitted"
+_admit_script = cache.register_script("""
+if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
+local avail = redis.call('HGET', KEYS[5], 'available')
+if avail and tonumber(avail) <= 0 then return 0 end
+local t = redis.call('TIME')
+local now = t[1] * 1000 + math.floor(t[2] / 1000)
+redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
+local free = tonumber(ARGV[1]) - redis.call('ZCARD', KEYS[2])
+if free <= 0 then return 0 end
+local nxt = redis.call('ZPOPMIN', KEYS[1], free)
+for i = 1, #nxt, 2 do
+  redis.call('ZADD', KEYS[2], now + tonumber(ARGV[2]), nxt[i])
+  redis.call('HSET', KEYS[3], nxt[i], now)
+end
+return #nxt / 2
+""")
+
+
+def admit_next(train_id: int) -> int:
+    return _admit_script(
+        keys=[qkey(train_id, "line"), qkey(train_id, "admitted"), qkey(train_id, "admitted_at"),
+              qkey(train_id, "sold_out_at"), f"train:{train_id}:summary"],
+        args=[QUEUE_ADMIT_LIMIT, ADMIT_SECONDS * 1000],
+    )
+
+
+def queue_leave(train_id: int, user_id: int):
+    """You're done (paid, declined, sold out, gave up): free your slot for the next person."""
+    try:
+        pipe = cache.pipeline()
+        pipe.zrem(qkey(train_id, "admitted"), user_id)
+        pipe.zrem(qkey(train_id, "line"), user_id)
+        pipe.sadd(qkey(train_id, "done"), user_id)
+        pipe.execute()
+        admit_next(train_id)  # hand the slot over right away, don't wait for the loop
+    except redis.RedisError as e:
+        print(f"queue: leave failed: {e.__class__.__name__}", flush=True)
+
+
+def is_admitted(train_id: int, user_id: int) -> bool:
+    until = cache.zscore(qkey(train_id, "admitted"), user_id)
+    return until is not None and until > time.time() * 1000
+
+
+def refresh_seat_summary(train_id: int):
+    """One small Postgres query: how many seats are free, how many are on hold.
+
+    Run by the admitter (admitter.py) every 0.25 s (4 queries/s), NOT once per waiting user.
+    This is what lets 5,000 people poll their position without touching Postgres.
+    """
+    with pool.connection() as db:
+        available, held = db.execute(
+            """SELECT count(*) FILTER (WHERE status = 'AVAILABLE'
+                                          OR (status = 'HELD' AND held_until < now())),
+                      count(*) FILTER (WHERE status = 'HELD' AND held_until >= now())
+               FROM seats WHERE train_id = %s""",
+            (train_id,),
+        ).fetchone()
+    pipe = cache.pipeline()
+    pipe.hset(f"train:{train_id}:summary", mapping={"available": available, "held": held})
+    pipe.expire(f"train:{train_id}:summary", 5)
+    if available == 0 and held == 0:
+        # Truly sold out: every seat is BOOKED. (Just "0 available" isn't enough:
+        # held seats come back when a payment fails.) Remember when it happened.
+        pipe.set(qkey(train_id, "sold_out_at"), int(time.time() * 1000), nx=True)
+    pipe.execute()
+
+
+# The loop that calls refresh_seat_summary() and admit_next() lives in admitter.py,
+# a separate process. The web app only calls admit_next() when someone leaves.
+
+
+def train_opens_at(train_id: int) -> datetime:
+    opens = cache.hget(info_key(train_id), "opens_at")
+    if opens is None:
+        opens = load_availability_from_db(train_id)[0]["opens_at"]
+    return datetime.fromtimestamp(float(opens), timezone.utc)
+
+
+class JoinIn(BaseModel):
+    train_id: int
+
+
+@app.post("/queue/join")
+def queue_join(body: JoinIn, user_id: int = Depends(current_user)):
+    """10:00:00: get in line. Returns your position and a queue token."""
+    if datetime.now(timezone.utc) < train_opens_at(body.train_id):
+        raise HTTPException(403, "Tatkal booking window is not open yet")
+    if cache.exists(qkey(body.train_id, "sold_out_at")):
+        return {"state": "sold_out"}
+    now_ms = int(time.time() * 1000)
+    position = _join_script(
+        keys=[qkey(body.train_id, "seq"), qkey(body.train_id, "line"),
+              qkey(body.train_id, "pos"), qkey(body.train_id, "joined_at")],
+        args=[user_id, now_ms],
+    )
+    # The token lets /queue/status work from Redis alone: no session lookup in Postgres.
+    token = secrets.token_hex(16)
+    cache.set(f"q:tok:{token}", f"{body.train_id}:{user_id}", ex=3600)
+    cache.sadd("q:trains", body.train_id)
+    return {"state": "waiting", "position": position, "queue_token": token}
+
+
+@app.get("/queue/status")
+def queue_status(token: str):
+    """Poll every few seconds. Reads only Redis, so it stays fast for 5,000 pollers."""
+    owner = cache.get(f"q:tok:{token}")
+    if not owner:
+        raise HTTPException(404, "unknown queue token")
+    train_id, user_id = (int(x) for x in owner.split(":"))
+    pipe = cache.pipeline()
+    pipe.zscore(qkey(train_id, "admitted"), user_id)
+    pipe.zrank(qkey(train_id, "line"), user_id)
+    pipe.hget(qkey(train_id, "pos"), user_id)
+    pipe.hgetall(f"train:{train_id}:summary")
+    pipe.exists(qkey(train_id, "sold_out_at"))
+    pipe.sismember(qkey(train_id, "done"), user_id)
+    admitted_until, ahead, position, summary, sold_out, done = pipe.execute()
+    seats = {k: int(v) for k, v in summary.items()}
+    if done:
+        state = "done"               # you had your turn (booked, declined, or gave up)
+    elif sold_out:
+        state = "sold_out"
+    elif admitted_until is not None and admitted_until > time.time() * 1000:
+        state = "admitted"           # your turn: go and book
+    elif ahead is not None:
+        state = "waiting"
+    else:
+        state = "expired"            # you were let in but didn't book in time
+    # Tell the page when to ask again. Near the front: every 2 s. Far back: up to every
+    # 15 s, because nothing will change for them soon. 5,000 people polling every 2 s
+    # is ~2,000 requests/s of pure overhead; this cuts it to a few hundred.
+    poll_after = min(15, max(2, round(2 * (ahead or 0) / QUEUE_ADMIT_LIMIT)))
+    return {"state": state, "position": int(position) if position else None,
+            "people_ahead": ahead, "seats": seats, "poll_after": poll_after,
+            "admitted_until_epoch": admitted_until / 1000 if admitted_until else None}
+
+
+@app.post("/queue/leave")
+def queue_leave_endpoint(token: str):
+    """The browser tells us you've given up, so your slot goes to the next person."""
+    owner = cache.get(f"q:tok:{token}")
+    if owner:
+        train_id, user_id = (int(x) for x in owner.split(":"))
+        queue_leave(train_id, user_id)
+    return {"ok": True}
+
+
 # ---------------------------------------------------------------- book
 class BookIn(BaseModel):
     train_id: int
@@ -294,6 +493,11 @@ class BookIn(BaseModel):
 
 @app.post("/bookings")
 def create_booking(body: BookIn, user_id: int = Depends(current_user)):
+    # [STAGE 5] THE GATE. Only people the waiting room has let in may try to book.
+    # This is checked in Redis BEFORE any Postgres work, so 5,000 impatient users
+    # can't put 5,000 booking transactions on the database at once.
+    if not is_admitted(body.train_id, user_id):
+        raise HTTPException(403, "not your turn yet: join the queue at /queue/join")
     # [STAGE 3] One borrowed connection, held only for these few milliseconds.
     with pool.connection() as db:
         opens_at = db.execute(
@@ -323,6 +527,18 @@ def create_booking(body: BookIn, user_id: int = Depends(current_user)):
                 (body.train_id,),
             ).fetchone()
             if not row:
+                # [STAGE 5] "No seat free right now" is NOT the same as "sold out". Seats on
+                # hold come back when a payment is declined. So if any are on hold, keep this
+                # person's turn and ask them to retry; only send them home if none are.
+                held = db.execute(
+                    """SELECT count(*) FROM seats WHERE train_id = %s
+                       AND status = 'HELD' AND held_until >= now()""",
+                    (body.train_id,),
+                ).fetchone()[0]
+                if held:
+                    raise HTTPException(409, f"no seat free right now, {held} on hold; "
+                                             "keep your turn and retry", headers={"Retry-After": "2"})
+                queue_leave(body.train_id, user_id)  # [STAGE 5] nothing left: free the slot
                 raise HTTPException(409, "sold out")
             seat_no = row[0]
 
@@ -474,6 +690,9 @@ def pay(booking_id: int, user_id: int = Depends(current_user)):
                   f"{e.__class__.__name__}", flush=True)
             if attempt < CONFIRM_ATTEMPTS - 1:
                 time.sleep(0.2 * 2 ** attempt)
+    # [STAGE 5] Whatever happened, this person is done booking: give the slot to the
+    # next person in line.
+    queue_leave(train_id, user_id)
     if outcome is None:
         # Every retry failed (the DB was down for ~10 s). The booking stays PAYING,
         # and its seat stays HELD for this booking, so nobody else can take it.

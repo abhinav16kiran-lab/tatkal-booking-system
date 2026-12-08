@@ -42,12 +42,30 @@ services:
       HOLD_SECONDS: "300"         # [STAGE 2] 5-minute seat hold
       REDIS_URL: redis://redis:6379/0   # [STAGE 4]
       CACHE_TTL_SECONDS: "5"            # [STAGE 4] a cached count lives at most 5 s
+      # [STAGE 5] Waiting room: at most this many users may book at once.
+      # QUEUE_ADMIT_LIMIT=100000 ./... effectively turns the waiting room off (for comparison).
+      QUEUE_ADMIT_LIMIT: "${QUEUE_ADMIT_LIMIT:-200}"
+      ADMIT_SECONDS: "60"               # [STAGE 5] an admitted user has 60 s to book
     ports:
       - "8000:8000"
     depends_on:
       db: { condition: service_healthy }
       payment: { condition: service_started }
       redis: { condition: service_healthy }   # [STAGE 4]
+
+  # [STAGE 5] The waiting room's doorman: lets the next people in line into booking.
+  admitter:
+    build: ./app
+    command: ["python", "admitter.py"]
+    environment:
+      DATABASE_URL: postgresql://tatkal:tatkal@db:5432/tatkal
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_ADMIT_LIMIT: "${QUEUE_ADMIT_LIMIT:-200}"
+      ADMIT_SECONDS: "60"
+      DB_POOL_SIZE: "1"
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
 
   # Only started when you ask for it: docker compose --profile loadtest run ...
   locust:

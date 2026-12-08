@@ -8,25 +8,27 @@ Tatkal seats. This project rebuilds that problem in stages:
 | 1 (tag `stage-1`) | A naive version that *will* break, so we can measure exactly how |
 | 2 (tag `stage-2`) | Fix double booking: seat locking, a unique constraint, 5-minute seat holds |
 | 3 (tag `stage-3`) | Fix database connection exhaustion: a connection pool + short transactions |
-| **4 (current)** | Take searches off the database: Redis cache for seat availability |
-| 5+ | Fix the remaining problems one at a time (plan: [ROADMAP.md](ROADMAP.md)) |
+| 4 (tag `stage-4`) | Take searches off the database: Redis cache for seat availability |
+| **5 (current)** | Virtual waiting room: a line with position numbers; only 200 people book at once |
+| 6+ | Fix the remaining problems one at a time (plan: [ROADMAP.md](ROADMAP.md)) |
 
-To see an older stage: `git checkout stage-3` (or `stage-2`, `stage-1`) (then `docker compose down -v && docker compose up -d --build`).
+To see an older stage: `git checkout stage-4` (or `stage-3`, `stage-2`, `stage-1`) (then `docker compose down -v && docker compose up -d --build`).
 
 ## What's in the box
 
 ```
-app/          FastAPI booking API (login, search, book, pay, view) + report.py audit
+app/          FastAPI booking API (login, queue, search, book, pay, view) + report.py audit
+              + admitter.py (waiting-room doorman) + cache_drift.py (cache vs DB monitor)
 payment/      Fake bank: each charge takes 1-3 s, 10% fail, every charge recorded in a ledger
 db/init.sql   Postgres schema + seed (1 train, 100 Tatkal seats)
-loadtest/     Locust script: 5,000 users all booking the instant the window opens
+loadtest/     Locust script: 5,000 users all joining the queue the instant the window opens
 run_loadtest.sh   One command: reset -> rush -> audit
 results/      Created by each run (CSV stats, HTML report, audit); git-ignored
 ```
 
 ```
  5,000 users ──► app (FastAPI, 4 workers, 20 pooled DB connections each) ──► Postgres (max 100 connections)
-                        ├──► Redis (cached "seats left", 5 s TTL)
+                        ├──► Redis (cached "seats left", 5 s TTL; the waiting-room line) ◄── admitter (lets 200 in at a time)
                         │
                         └──► payment (fake bank, 2 workers) ──► payment_ledger table
 ```
@@ -43,6 +45,8 @@ docker compose up -d --build
 curl -X POST localhost:8000/admin/reset -H 'content-type: application/json' -d '{"opens_in_seconds": 5}'
 curl -X POST localhost:8000/login -H 'content-type: application/json' -d '{"username":"me"}'   # -> token
 curl localhost:8000/trains/12951/availability
+curl -X POST localhost:8000/queue/join -H "Authorization: Bearer <token>" -H 'content-type: application/json' -d '{"train_id":12951}'  # -> position, queue_token
+curl "localhost:8000/queue/status?token=<queue_token>"                                                # wait for "admitted"
 curl -X POST localhost:8000/bookings -H "Authorization: Bearer <token>" -H 'content-type: application/json' -d '{"train_id":12951}'
 curl -X POST localhost:8000/bookings/<id>/pay -H "Authorization: Bearer <token>"
 curl localhost:8000/bookings/<id> -H "Authorization: Bearer <token>"
@@ -53,9 +57,9 @@ curl localhost:8000/bookings/<id> -H "Authorization: Bearer <token>"
 
 # Smaller or bigger runs:
 USERS=500 SPAWN_RATE=100 ./run_loadtest.sh
-# Output files are named by STAGE (default stage4): results/stage4.html, results/stage4_audit.txt,
-# results/stage4_server.txt (peak DB connections, DB errors, dropped connections),
-# results/stage4_cache_drift.txt (Redis vs Postgres seats-left, every 0.5 s)
+# Output files are named by STAGE (default stage5): results/stage5.html, results/stage5_audit.txt,
+# results/stage5_server.txt (peak/active DB connections, DB transactions, DB errors, dropped connections),
+# results/stage5_cache_drift.txt (Redis vs Postgres seats-left, every 0.5 s)
 STAGE=my-experiment ./run_loadtest.sh
 
 # 4. Audit the database at any time
@@ -71,7 +75,7 @@ docker compose down -v && docker compose up -d --build
 The script resets the DB and schedules the booking window 45 s in the future.
 Locust spawns all 5,000 users during that time; they log in and wait. When the
 clock hits the opening time, they all fire at once. After the run, open
-`results/stage4.html` in a browser for graphs.
+`results/stage5.html` in a browser for graphs.
 
 Postgres is exposed on **localhost:5433** (5432 was taken by a local Postgres).
 Base images come from `public.ecr.aws/docker/library/...`, an official mirror of
@@ -82,7 +86,10 @@ Docker Hub, because pulls from Docker Hub hung on the machine this was built on.
 1. Logs in early (like people do at 9:55) and reads the window opening time.
 2. Waits until 10:00:00.
 3. Search → book → pay → view ticket.
-4. On a server error or timeout, retries search/book up to 3 times, like a frustrated human. Gives up after 30 s without a response.
+   *Since Stage 5:* joins the waiting room, checks its position as often as the server
+   suggests (2–15 s), and only when admitted: search → book → pay → view ticket. While
+   every seat is on hold, it keeps its turn and retries booking every 2 s.
+4. On a server error or timeout, retries search/book (Stage 5: join) up to 3 times, like a frustrated human. Gives up after 30 s without a response.
 5. Never pays twice. Stops when it gets a ticket, gets "sold out", or gets "payment declined".
 
 ## Stage 1 design decisions (and why they're naive)
@@ -592,3 +599,180 @@ in line, but only a fixed number into booking at a time.
 2. "0 left right now" makes people leave even though held seats may come back (Stage 5)
 3. The 5 s bank timeout can still charge someone without a ticket; no refunds (Stage 6)
 4. No limit on how often one user or bot can call us (Stage 8)
+
+## Stage 5: virtual waiting room
+
+**Only the way people get *into* booking changed.** Seat locking, holds, the
+connection pool, the cache, and the bank are all the same as Stage 4. Changed
+code is marked `[STAGE 5]` in `app/main.py`, `app/admitter.py`, `app/report.py`,
+`loadtest/locustfile.py`, `docker-compose.yml` and `run_loadtest.sh`.
+
+### The problem, in simple words
+
+At 10:00:00, all 5,000 people rush the door at once. Stages 3 and 4 made each
+request cheap, but:
+
+- the crowd still arrives in one instant, and whoever's request happens to land first wins;
+- everyone who wants a seat goes straight for the booking code, which is the
+  part that does real database work (locks, inserts, transactions);
+- people saw "0 seats left" while seats were merely **on hold**, and went home.
+  Then held seats came back and nobody was there to buy them (Stage 4's unsold seat).
+
+### The fix: a waiting room, like at a bank counter with token numbers
+
+```
+10:00  POST /queue/join     ──► "You are #1,234 in line"   (a number from Redis, in order of arrival)
+       GET  /queue/status   ──► "1,034 people ahead of you" (poll; reads Redis only, never Postgres)
+                                   ...
+                            ──► "It's your turn!"           (you're one of at most 200 inside)
+       search ─► book ─► pay    (only now do you touch the booking code and Postgres)
+       done (paid / declined / gave up) ──► your slot goes to the next person in line
+```
+
+How it works:
+
+1. **Take a number.** `POST /queue/join` gives you the next number from a Redis
+   counter (`INCR`) and puts you in a Redis sorted set ordered by that number. A
+   small Lua script makes it atomic: two people can never get the same number,
+   and clicking "join" twice gives you your *old* number back.
+2. **Wait, cheaply.** `GET /queue/status` reads only Redis: your place in line,
+   seats free and on hold. 5,000 people refreshing this page never touch Postgres.
+   The server also says **when to ask again** (`poll_after`): every 2 s near the
+   front of the line, up to every 15 s at the back, where nothing will change soon.
+3. **Only 200 inside at once.** A separate small service, the **admitter**
+   (`app/admitter.py`), runs every 0.25 s. It counts how many people are inside
+   and lets the next ones in, up to `QUEUE_ADMIT_LIMIT=200`. Being admitted lasts
+   60 s. `POST /bookings` now checks "were you admitted?" in Redis **before**
+   doing any database work, so nobody can skip the line.
+4. **Leaving frees your slot.** When you pay, are declined, get "sold out" or close
+   the page, your slot goes to the next person right away.
+5. **"No seat free right now" ≠ "sold out".** If every seat is taken *or on
+   hold*, booking answers "no seat free right now, N on hold, keep your turn and
+   retry" (`409` + `Retry-After: 2`), and the admitter lets nobody new in. When a
+   payment is declined and a seat comes back, it goes to someone already inside,
+   who is near the front of the line. Only when every seat is **BOOKED** does the
+   queue say **sold out** to everyone still waiting.
+
+### Getting it right took four tries (and each taught something)
+
+The first versions "worked" but the numbers exposed problems. Files for tries 1–2
+are kept in `results/stage5_try1*` and `results/stage5_try2*`. Try 3's files were
+overwritten by the final run 1 (same file name, my mistake); its numbers are as
+recorded below.
+
+| Try | What went wrong | What I changed |
+|---|---|---|
+| 1 | Everyone polled every 2–3 s, whatever their place in line: about 2,000 requests/s, mostly people at #3,000 asking a question whose answer won't change for a while. | The server tells each person when to poll next (`poll_after`, 2–15 s depending on place in line). (In practice this changed the total little here, because the whole sale is over in ~13 s. It matters for longer queues.) |
+| 1 | People who saw "sold out" and left were still in the line, and the admitter kept "admitting" them for minutes afterwards. | Admit nobody once the train is truly sold out. |
+| 2 | Admissions **stalled** for ~2 s exactly when 1,200 people joined. The admitting loop was a background thread inside each web worker, and during the spike it was competing with 40 busy request threads for Python's GIL (only one thread runs Python code at a time per process). | Moved it to its own tiny container, `admitter`. A process that serves no web requests is never too busy to tick on time. |
+| 3 | Unfair: the last ticket went to person **#1,083**, while 983 people ahead of them got nothing. People admitted early hit "sold out" while seats were only on hold, went home, and the seats that came back went to whoever was admitted *later*. | "On hold" now means "keep your turn and retry", and nobody new is admitted while no seat is free. |
+
+### Stage 5 results: compared with all previous stages
+
+Same test: 5,000 users, 100 seats, same laptop, two runs.
+
+| | Stage 1 | Stage 2 | Stage 3 | Stage 4 | **Stage 5** |
+|---|---|---|---|---|---|
+| **Seats sold** (of 100) | 655–726 tickets, but only 17–18 real seats (oversold) | 39–44 | 100 | 99–100 | **100** (both runs) |
+| Window opening → train truly sold out | – | – | 9.8–10.0 s | 8.7–9.6 s (+1 seat never sold) | **12.4–13.3 s** (last ticket confirmed) |
+| **Double bookings** | 17–20 seats | 0 | 0 | 0 | **0** |
+| **Paid but no seat** | 0 (but ~700 paid for a shared seat) | 0 | 0 | 0 | **0** |
+| **Failed requests** | 48–50% | 26–27% | 19–20% | 19–20% | **11–13%** * |
+| ...of which front-door drops | some | 2,664 | ~3,800–3,900 | ~3,700–3,900 | **~3,300–3,900** (now on `join`) |
+| **DB errors** ("too many clients") | ~9,300 | ~2,900 | 0 | 0 | **0** |
+| Users who got a place in line / got an answer | – | – | – | – | **5,000 of 5,000** |
+| **Search time**: median / max | 2.3–3.5 s / 30–38 s | 5.6–6.1 s / 18–20 s | 2.8–3.5 s / 6.8–7.6 s | 2.7–2.9 s / 6.4–7.1 s | **0.24–0.88 s / 0.9–1.3 s** (only admitted users search) |
+| **Booking time**: median / max | 0.3 s / 1.2 s | 0.5 s / 1.1 s | 0.15–0.16 s / 0.67–0.94 s | 0.14–0.15 s / 0.65–0.75 s | **0.15 s / 1.0–1.3 s** † |
+| Join the queue: median / max | – | – | – | – | 2.0–2.3 s / 10–12 s |
+| "What's my position?": median | – | – | – | – | **0.03–0.04 s** |
+| **Slowest 5%** (p95, all requests) | 22–25 s | 14–16 s | 5.2–5.7 s | 4.7–5.1 s | **6.3–7.7 s** (the slowest are joins, see below) |
+| Winners' place in line: best / median / worst | – | – | – | – | **2–3 / 85–144 / 251–289** |
+
+† Includes the quick "no seat free right now, retry" answers (636–861 booking
+requests for ~110 actual holds), which pull the median down.
+
+\* Not exactly comparable: Stage 5 adds ~10,000 cheap status polls, which almost
+never fail, so the percentage drops partly because there are more requests. The
+count of front-door failures is about the same as in Stages 3–4.
+
+Raw files: `results/stage5*` (`_audit.txt`, `_server.txt`, `_dbconns.txt`, `_cache_drift.txt`, `.html`).
+
+### How the waiting room protects the database: same code, gate wide open
+
+To isolate the effect of the waiting room's limit, I ran the **same Stage 5 code**
+with `QUEUE_ADMIT_LIMIT=100000` (everyone who joins is let straight in). Only that
+one number differs. (A first attempt, `results/stage5_no_limit_flawed*`, is not
+used: the variable wasn't exported, so the load-test script's `docker compose run`
+quietly recreated the app container with the default limit just before the rush.)
+
+```bash
+export QUEUE_ADMIT_LIMIT=100000      # export it, so the load-test script's docker compose sees it too
+docker compose up -d app admitter && STAGE=stage5_no_limit ./run_loadtest.sh
+unset QUEUE_ADMIT_LIMIT && docker compose up -d app admitter
+```
+
+| | Limit 200 (two runs) | No limit |
+|---|---|---|
+| Booking requests that reached the booking code | **636–861** | **5,753** |
+| Postgres transactions during the run | **19,307–20,144** | **35,108** (+75–80%) |
+| Booking time: median / max | **0.15 s / 1.0–1.3 s** | 2.4 s / 3.2 s (16× slower median) |
+| "What's my position?": median | 0.03–0.04 s | 1.2 s |
+| People who got a place in line | **5,000** | 3,598 (the busy app dropped more joins) |
+| Train sold out after | **12.4–13.3 s** | 15.2 s |
+| Winners' place in line: median / worst | **85–144 / 251–289** | 226 / 847 |
+| People ahead of the last winner who got nothing | 151–189 | 747 |
+| Seats sold / double bookings | 100 / 0 | 100 / 0 |
+
+In simple words:
+
+- **Without the limit**, everyone who joined went straight for the booking code. When all
+  seats were on hold, thousands of them kept retrying "is a seat free yet?", and
+  every retry is a real database transaction. That's 5,753 booking attempts for 100 seats,
+  75–80% more total database work, and booking 16× slower for everyone, including
+  the people who were about to get a seat.
+- **With the limit**, at most 200 people are inside. The other 4,800 wait in a
+  line that lives entirely in Redis. Postgres only ever sees the work of 200
+  people at a time, whatever the size of the crowd. With 50,000 people, the
+  database load would be the **same**; only the line would be longer.
+- **Honest note:** at this scale (100 seats, and after Stages 3–4 made every
+  query cheap), Postgres never got close to overloaded in either run. Peak *active*
+  queries during the rush were 3–5 with or without the limit. The limit's effect
+  shows up as **total work and speed**, not as a database falling over. The
+  waiting room's real promise is that DB load stays **bounded** at any crowd size;
+  without it, load grows with the crowd.
+
+### What the waiting room did, in simple words
+
+- **Fair: first come, first served (in batches of 200).** Every ticket went to
+  someone in the first ~290 places in line. Before, it was a lottery decided by
+  network luck. Why didn't #1–#100 get exactly the 100 seats? The first 200 are
+  let in *together* and race for 100 seats, so inside that group it's
+  still whoever clicks fastest. A smaller limit would be fairer but slower to
+  sell out; that's the knob `QUEUE_ADMIT_LIMIT` controls. A few early people (8–13)
+  also lost their seat because their payment was declined.
+- **No unsold seats.** People waiting don't give up on "0 left right now"; they're
+  only sent home when everything is truly BOOKED. Both runs sold 100/100.
+- **Cheap waiting.** Polling your place in line takes ~30 ms and never touches Postgres.
+- **The crowd can't skip the line.** `/bookings` refuses anyone who wasn't admitted
+  (`403 not your turn`), checked in Redis before any database work.
+
+### What Stage 5 revealed: the next problems
+
+1. **The front door is still the bottleneck.** The 10:00 spike just moved from
+   "search" to "join the queue": ~3,300–3,900 join attempts were dropped by the
+   full TCP listen queue and had to be retried, which is why joining took up to
+   10–12 s and why the "slowest 5%" got a little worse. A waiting room orders the
+   crowd once it's inside; it doesn't make the door wider. Real systems open the
+   waiting room **before** the sale (so people arrive over minutes, not one
+   second), and put a CDN or load balancer with a big accept queue in front.
+   More app servers behind a load balancer are Stage 7.
+2. **The queue lives in one Redis.** If Redis restarts, everyone loses their place.
+   (Stage 12, chaos testing, will show what happens.)
+3. **A bot can join with many accounts** and get many places in line. Rate
+   limiting and CAPTCHA are Stage 8.
+
+### Still broken (for later stages)
+
+1. The 5 s bank timeout can still charge someone without a ticket; no refunds or idempotency keys (Stage 6)
+2. One app container; the front door overflows at 10:00 (Stage 7)
+3. Bots can grab many places in line (Stage 8)

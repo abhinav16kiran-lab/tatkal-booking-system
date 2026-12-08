@@ -5,6 +5,7 @@ Post-test audit. Reads the database directly and answers:
   3. [STAGE 2] Are any bookings stuck, or seats left empty?
   [STAGE 3] Also counts bookings stuck in PAYING (bank answered, result never saved).
   [STAGE 4] Cache hit ratio, and whether the cached seat count matches the DB.
+  [STAGE 5] Waiting room: how many joined, how long they waited, was it first-come-first-served?
 Run:  docker compose exec app python report.py
 """
 import os
@@ -78,6 +79,21 @@ cached_now = r.get("train:12951:available")
 db_now = q("""SELECT count(*) FROM seats WHERE train_id = 12951
               AND (status = 'AVAILABLE' OR (status = 'HELD' AND held_until < now()))""")[0][0]
 
+# [STAGE 5] Waiting room stats (from Redis).
+T = 12951
+positions = {int(u): int(p) for u, p in r.hgetall(f"q:{T}:pos").items()}
+joined_at = {int(u): int(v) for u, v in r.hgetall(f"q:{T}:joined_at").items()}
+admitted_at = {int(u): int(v) for u, v in r.hgetall(f"q:{T}:admitted_at").items()}
+sold_out_at = r.get(f"q:{T}:sold_out_at")
+opens_at_ms = q("SELECT extract(epoch FROM booking_opens_at) * 1000 FROM trains WHERE id = 12951")[0][0]
+winners = [u for (u,) in q("SELECT user_id FROM bookings WHERE status = 'CONFIRMED'")]
+waits = sorted((admitted_at[u] - joined_at[u]) / 1000 for u in admitted_at if u in joined_at)
+
+
+def pct(xs, p):
+    return xs[min(len(xs) - 1, int(p / 100 * len(xs)))] if xs else None
+
+
 line = "-" * 60
 print(line)
 print("BOOKING AUDIT")
@@ -115,6 +131,23 @@ print(f"Searches answered from cache   : {hits} of {total}"
 print(f"Searches that went to Postgres : {misses}")
 print(f"Seats left: cache={cached_now if cached_now is not None else '(expired)'}  DB={db_now}")
 print(line)
+if positions:
+    win_pos = sorted(positions[u] for u in winners if u in positions)
+    last_win = win_pos[-1] if win_pos else 0
+    # Users who were AHEAD of the last winner in line, but got nothing. Why? See below.
+    passed_over = [u for u, p in positions.items() if p < last_win and u not in set(winners)]
+    pf = {u for (u,) in q("SELECT DISTINCT user_id FROM bookings WHERE status = 'PAYMENT_FAILED'")}
+    print(f"Joined the waiting room        : {len(positions)}")
+    print(f"Let into booking (admitted)    : {len(admitted_at)}")
+    print(f"Wait in line (median/p95/max)  : {pct(waits, 50):.1f} s / {pct(waits, 95):.1f} s / {waits[-1]:.1f} s"
+          if waits else "Wait in line                   : -")
+    print(f"Positions of ticket winners    : best {win_pos[0] if win_pos else '-'}, "
+          f"median {pct(win_pos, 50) if win_pos else '-'}, worst {last_win}")
+    print(f"Ahead of the last winner but no ticket: {len(passed_over)} "
+          f"({len(set(passed_over) & pf)} had their payment declined)")
+    if sold_out_at:
+        print(f"'Sold out' announced           : {(int(sold_out_at) - float(opens_at_ms)) / 1000:.1f} s after opening")
+    print(line)
 if timing:
     print(f"Window open -> last booking    : {fmt(timing[0][0])}")
     print(f"Window open -> last CONFIRMED  : {fmt(timing[0][1])}")
